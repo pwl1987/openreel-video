@@ -1,5 +1,6 @@
 import { create } from "zustand";
 import { subscribeWithSelector, persist } from "zustand/middleware";
+import type { PreviewQuality } from "../components/editor/preview/preview-resolution";
 
 export type PanelId =
   | "mediaLibrary"
@@ -7,7 +8,9 @@ export type PanelId =
   | "effects"
   | "audioMixer"
   | "colorGrading"
-  | "subtitles";
+  | "subtitles"
+  | "ai"
+  | "agentChat";
 
 export type SelectionType =
   | "clip"
@@ -17,7 +20,11 @@ export type SelectionType =
   | "marker"
   | "text-clip"
   | "shape-clip"
-  | "subtitle";
+  | "subtitle"
+  | "transition"
+  | "motion-instance";
+
+export type DesktopPage = "edit" | "motion" | "color" | "deliver";
 
 export interface SelectionItem {
   type: SelectionType;
@@ -60,6 +67,8 @@ export interface KeyboardShortcuts {
 export interface UIState {
   selectedItems: SelectionItem[];
   lastSelectedItem: SelectionItem | null;
+  effectApplicationClipId: string | null;
+  effectApplicationLabel: string | null;
   snapSettings: SnapSettings;
   panels: Record<PanelId, PanelState>;
   shortcuts: KeyboardShortcuts;
@@ -68,6 +77,8 @@ export interface UIState {
   showThumbnails: boolean;
   showKeyframes: boolean;
   autoScroll: boolean;
+  timelineMaximized: boolean;
+  playbackQuality: PreviewQuality;
   activeModal: string | null;
   modalData: Record<string, unknown> | null;
   contextMenu: {
@@ -86,6 +97,9 @@ export interface UIState {
   motionPathMode: boolean;
   motionPathClipId: string | null;
   keyframeEditorOpen: boolean;
+  inspectorActiveTab: string;
+  desktopPage: DesktopPage;
+  setDesktopPage(page: DesktopPage): void;
   select: (item: SelectionItem, addToSelection?: boolean) => void;
   selectMultiple: (items: SelectionItem[]) => void;
   deselect: (itemId: string) => void;
@@ -112,6 +126,9 @@ export interface UIState {
   setShowThumbnails: (show: boolean) => void;
   setShowKeyframes: (show: boolean) => void;
   setAutoScroll: (enabled: boolean) => void;
+  setTimelineMaximized: (maximized: boolean) => void;
+  setPlaybackQuality: (quality: PreviewQuality) => void;
+  toggleTimelineMaximized: () => void;
   openModal: (modalId: string, data?: Record<string, unknown>) => void;
   closeModal: () => void;
   showContextMenu: (x: number, y: number, items: ContextMenuItem[]) => void;
@@ -127,6 +144,7 @@ export interface UIState {
   setMotionPathMode: (enabled: boolean, clipId?: string) => void;
   setKeyframeEditorOpen: (open: boolean) => void;
   toggleKeyframeEditor: () => void;
+  setInspectorActiveTab: (tabId: string) => void;
   exportState: {
     isExporting: boolean;
     progress: number;
@@ -137,6 +155,8 @@ export interface UIState {
     progress: number;
     phase: string;
   }) => void;
+  startEffectApplication: (clipId: string, label?: string) => void;
+  finishEffectApplication: () => void;
 }
 
 export interface ContextMenuItem {
@@ -182,6 +202,8 @@ const DEFAULT_PANELS: Record<PanelId, PanelState> = {
   audioMixer: { visible: false, width: 300 },
   colorGrading: { visible: false, width: 400 },
   subtitles: { visible: false, width: 300 },
+  ai: { visible: false, width: 300 },
+  agentChat: { visible: false, width: 380 },
 };
 
 export const useUIStore = create<UIState>()(
@@ -190,6 +212,8 @@ export const useUIStore = create<UIState>()(
       (set, get) => ({
         selectedItems: [],
         lastSelectedItem: null,
+        effectApplicationClipId: null,
+        effectApplicationLabel: null,
 
         snapSettings: DEFAULT_SNAP_SETTINGS,
 
@@ -202,6 +226,8 @@ export const useUIStore = create<UIState>()(
         showThumbnails: true,
         showKeyframes: true,
         autoScroll: true,
+        timelineMaximized: false,
+        playbackQuality: "auto",
 
         activeModal: null,
         modalData: null,
@@ -220,6 +246,10 @@ export const useUIStore = create<UIState>()(
 
         keyframeEditorOpen: false,
 
+        inspectorActiveTab: "transform",
+
+        desktopPage: "edit",
+
         showWelcomeScreen: true,
         skipWelcomeScreen: false,
 
@@ -230,6 +260,20 @@ export const useUIStore = create<UIState>()(
         },
 
         setExportState: (state) => set({ exportState: state }),
+
+        startEffectApplication: (clipId: string, label?: string) => {
+          set({
+            effectApplicationClipId: clipId,
+            effectApplicationLabel: label ?? null,
+          });
+        },
+
+        finishEffectApplication: () => {
+          set({
+            effectApplicationClipId: null,
+            effectApplicationLabel: null,
+          });
+        },
 
         select: (item: SelectionItem, addToSelection = false) => {
           const { selectedItems } = get();
@@ -451,6 +495,18 @@ export const useUIStore = create<UIState>()(
           set({ autoScroll: enabled });
         },
 
+        setTimelineMaximized: (maximized: boolean) => {
+          set({ timelineMaximized: maximized });
+        },
+
+        toggleTimelineMaximized: () => {
+          set((state) => ({ timelineMaximized: !state.timelineMaximized }));
+        },
+
+        setPlaybackQuality: (quality: PreviewQuality) => {
+          set({ playbackQuality: quality });
+        },
+
         openModal: (modalId: string, data?: Record<string, unknown>) => {
           set({
             activeModal: modalId,
@@ -519,6 +575,12 @@ export const useUIStore = create<UIState>()(
           set((state) => ({ keyframeEditorOpen: !state.keyframeEditorOpen }));
         },
 
+        setInspectorActiveTab: (tabId: string) => {
+          set({ inspectorActiveTab: tabId });
+        },
+
+        setDesktopPage: (page) => set({ desktopPage: page }),
+
         setShowWelcomeScreen: (show: boolean) => {
           set({ showWelcomeScreen: show });
         },
@@ -532,11 +594,18 @@ export const useUIStore = create<UIState>()(
       }),
       {
         name: "openreel-ui-preferences",
-        version: 1,
+        version: 2,
         migrate: (persisted: unknown, version: number) => {
           const state = persisted as Record<string, unknown>;
           if (version === 0) {
             state.snapSettings = DEFAULT_SNAP_SETTINGS;
+          }
+          if (version < 2) {
+            const panels = (state.panels ?? {}) as Record<string, PanelState>;
+            if (!panels.agentChat) {
+              panels.agentChat = DEFAULT_PANELS.agentChat;
+            }
+            state.panels = panels;
           }
           return state;
         },
@@ -549,7 +618,11 @@ export const useUIStore = create<UIState>()(
           showThumbnails: state.showThumbnails,
           showKeyframes: state.showKeyframes,
           autoScroll: state.autoScroll,
+          timelineMaximized: state.timelineMaximized,
+          playbackQuality: state.playbackQuality,
           skipWelcomeScreen: state.skipWelcomeScreen,
+          inspectorActiveTab: state.inspectorActiveTab,
+          desktopPage: state.desktopPage,
         }),
       },
     ),

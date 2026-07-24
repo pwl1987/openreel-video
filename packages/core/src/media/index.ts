@@ -19,7 +19,20 @@ export {
   PROXY_PRESETS,
   PROXY_THRESHOLDS,
 } from "./ffmpeg-fallback";
-export type { ProxySettings, TranscodeOptions } from "./ffmpeg-fallback";
+export type { ProxySettings, TranscodeOptions, AudioProbeResult, AudioStreamInfo } from "./ffmpeg-fallback";
+
+// Native media bridge (desktop) + shared audio-extract helper
+export {
+  getBridge,
+  materializeToTemp,
+  nativeMediaAvailable,
+  proxyViaNative,
+  transcodeViaNative,
+  extractAudioWavViaNative,
+  probeAudioStreamCountViaNative,
+} from "./native-media-bridge";
+export type { NativeMediaBridge } from "./native-media-bridge";
+export { extractAudioWav } from "./extract-audio";
 
 // Media Import Service
 export {

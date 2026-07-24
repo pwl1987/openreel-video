@@ -1,5 +1,7 @@
 import { create } from "zustand";
-import { subscribeWithSelector } from "zustand/middleware";
+import { persist, subscribeWithSelector } from "zustand/middleware";
+
+export const TIMELINE_WORKSPACE_STORAGE_KEY = "openreel-timeline-workspace";
 
 export const ZOOM_PRESETS = {
   MIN: 10,
@@ -12,6 +14,7 @@ export type PlaybackState = "stopped" | "playing" | "paused";
 export interface TimelineState {
   playheadPosition: number;
   playbackState: PlaybackState;
+  playbackLockedReason: string | null;
   playbackRate: number;
   pixelsPerSecond: number;
   scrollX: number;
@@ -32,6 +35,8 @@ export interface TimelineState {
   pause: () => void;
   stop: () => void;
   togglePlayback: () => void;
+  lockPlayback: (reason?: string) => void;
+  unlockPlayback: () => void;
   setPlaybackRate: (rate: number) => void;
   setPlayheadPosition: (position: number) => void;
   seekTo: (position: number) => void;
@@ -52,7 +57,7 @@ export interface TimelineState {
   setViewportDimensions: (width: number, height: number) => void;
   setTrackHeight: (height: number) => void;
   setTrackHeightById: (trackId: string, height: number) => void;
-  getTrackHeight: (trackId: string) => number;
+  getTrackHeight: (trackId: string, trackType?: string) => number;
   setLoopEnabled: (enabled: boolean) => void;
   setLoopRange: (start: number, end: number) => void;
   timeToPixels: (time: number) => number;
@@ -69,9 +74,12 @@ export interface TimelineState {
 }
 
 export const useTimelineStore = create<TimelineState>()(
-  subscribeWithSelector((set, get) => ({
+  subscribeWithSelector(
+    persist(
+      (set, get) => ({
     playheadPosition: 0,
     playbackState: "stopped",
+    playbackLockedReason: null,
     playbackRate: 1.0,
 
     pixelsPerSecond: ZOOM_PRESETS.DEFAULT,
@@ -80,7 +88,7 @@ export const useTimelineStore = create<TimelineState>()(
 
     viewportWidth: 800,
     viewportHeight: 400,
-    trackHeight: 80,
+    trackHeight: 62,
     trackHeights: {},
 
     loopEnabled: false,
@@ -95,6 +103,9 @@ export const useTimelineStore = create<TimelineState>()(
     keyframeEditMode: false,
 
     play: () => {
+      if (get().playbackLockedReason) {
+        return;
+      }
       set({ playbackState: "playing" });
     },
 
@@ -107,12 +118,23 @@ export const useTimelineStore = create<TimelineState>()(
     },
 
     togglePlayback: () => {
-      const { playbackState } = get();
+      const { playbackLockedReason, playbackState } = get();
+      if (playbackLockedReason) {
+        return;
+      }
       if (playbackState === "playing") {
         set({ playbackState: "paused" });
       } else {
         set({ playbackState: "playing" });
       }
+    },
+
+    lockPlayback: (reason?: string) => {
+      set({ playbackLockedReason: reason ?? "Applying effect" });
+    },
+
+    unlockPlayback: () => {
+      set({ playbackLockedReason: null });
     },
 
     setPlaybackRate: (rate: number) => {
@@ -263,10 +285,11 @@ export const useTimelineStore = create<TimelineState>()(
       }));
     },
 
-    getTrackHeight: (trackId: string) => {
+    getTrackHeight: (trackId: string, _trackType?: string) => {
       const { trackHeights, trackHeight } = get();
-      // Fallback to default trackHeight if track-specific height not set (nullish coalescing)
-      return trackHeights[trackId] ?? trackHeight;
+      const override = trackHeights[trackId];
+      if (override !== undefined) return override;
+      return trackHeight;
     },
 
     setLoopEnabled: (enabled: boolean) => {
@@ -369,5 +392,14 @@ export const useTimelineStore = create<TimelineState>()(
     setKeyframeEditMode: (enabled: boolean) => {
       set({ keyframeEditMode: enabled });
     },
-  })),
+      }),
+      {
+        name: TIMELINE_WORKSPACE_STORAGE_KEY,
+        partialize: (state) => ({
+          trackHeight: state.trackHeight,
+          trackHeights: state.trackHeights,
+        }),
+      },
+    ),
+  ),
 );

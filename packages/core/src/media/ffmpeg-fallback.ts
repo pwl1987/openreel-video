@@ -1,4 +1,6 @@
 import type { ExportProgress } from "../export/types";
+
+const FFMPEG_CORE_BASE_URL = "https://unpkg.com/@ffmpeg/core@0.12.6/dist/esm";
 type FFmpegInstance = {
   load(options?: {
     coreURL?: string;
@@ -12,14 +14,31 @@ type FFmpegInstance = {
   exec(args: string[]): Promise<number>;
   on(
     event: string,
-    callback: (data: { progress: number; time?: number }) => void,
+    callback: (data: { progress?: number; time?: number; message?: string; type?: string }) => void,
   ): void;
   off(
     event: string,
-    callback?: (data: { progress: number; time?: number }) => void,
+    callback?: (data: { progress?: number; time?: number; message?: string; type?: string }) => void,
   ): void;
   terminate(): void;
 };
+
+export interface AudioStreamInfo {
+  index: number;
+  codec: string;
+  sampleRate: number;
+  channels: number;
+  channelLayout: string;
+}
+
+export interface AudioProbeResult {
+  audioStreamCount: number;
+  streams: AudioStreamInfo[];
+}
+
+export interface AudioExtractionOptions {
+  onProgress?: (progress: ExportProgress) => void;
+}
 
 export interface ProxySettings {
   scale: number;
@@ -87,7 +106,7 @@ export class FFmpegFallback {
   private loaded = false;
   private loading: Promise<void> | null = null;
   private progressCallback:
-    | ((data: { progress: number; time?: number }) => void)
+    | ((data: { progress?: number; time?: number; message?: string; type?: string }) => void)
     | null = null;
 
   private calculateBufsize(bitrate: string): string {
@@ -113,34 +132,15 @@ export class FFmpegFallback {
 
       this.ffmpeg = new FFmpeg() as unknown as FFmpegInstance;
 
-      const useMultiThread = typeof crossOriginIsolated !== "undefined" && crossOriginIsolated;
-      const baseURL = useMultiThread
-        ? "https://unpkg.com/@ffmpeg/core-mt@0.12.6/dist/esm"
-        : "https://unpkg.com/@ffmpeg/core@0.12.6/dist/esm";
+      const [coreURL, wasmURL] = await Promise.all([
+        toBlobURL(`${FFMPEG_CORE_BASE_URL}/ffmpeg-core.js`, "text/javascript"),
+        toBlobURL(`${FFMPEG_CORE_BASE_URL}/ffmpeg-core.wasm`, "application/wasm"),
+      ]);
 
-      if (useMultiThread) {
-        const [coreURL, wasmURL, workerURL] = await Promise.all([
-          toBlobURL(`${baseURL}/ffmpeg-core.js`, "text/javascript"),
-          toBlobURL(`${baseURL}/ffmpeg-core.wasm`, "application/wasm"),
-          toBlobURL(`${baseURL}/ffmpeg-core.worker.js`, "text/javascript"),
-        ]);
-
-        await this.ffmpeg.load({
-          coreURL,
-          wasmURL,
-          workerURL,
-        });
-      } else {
-        const [coreURL, wasmURL] = await Promise.all([
-          toBlobURL(`${baseURL}/ffmpeg-core.js`, "text/javascript"),
-          toBlobURL(`${baseURL}/ffmpeg-core.wasm`, "application/wasm"),
-        ]);
-
-        await this.ffmpeg.load({
-          coreURL,
-          wasmURL,
-        });
-      }
+      await this.ffmpeg.load({
+        coreURL,
+        wasmURL,
+      });
 
       this.loaded = true;
     } catch (error) {
@@ -192,16 +192,17 @@ export class FFmpegFallback {
     }
 
     this.progressCallback = ({ progress, time }) => {
+      const p = progress ?? 0;
       let estimatedTimeRemaining = 0;
-      if (totalDuration && time && progress > 0) {
+      if (totalDuration && time && p > 0) {
         const elapsedTime = time / 1000000;
-        const rate = elapsedTime / progress;
-        estimatedTimeRemaining = (1 - progress) * rate;
+        const rate = elapsedTime / p;
+        estimatedTimeRemaining = (1 - p) * rate;
       }
 
       onProgress({
-        phase: progress < 1 ? "encoding" : "complete",
-        progress: Math.min(progress, 1),
+        phase: p < 1 ? "encoding" : "complete",
+        progress: Math.min(p, 1),
         currentFrame: 0,
         totalFrames: 0,
         estimatedTimeRemaining,
@@ -278,7 +279,11 @@ export class FFmpegFallback {
     });
   }
 
-  async extractAudioAsWav(file: File | Blob): Promise<Blob> {
+  async extractAudioAsWav(
+    file: File | Blob,
+    streamIndex?: number,
+    options: AudioExtractionOptions = {},
+  ): Promise<Blob> {
     await this.load();
     this.ensureLoaded();
 
@@ -288,23 +293,27 @@ export class FFmpegFallback {
     try {
       const inputData = await this.fileToUint8Array(file);
       await this.ffmpeg!.writeFile(inputFilename, inputData);
+      this.setupProgressTracking(options.onProgress);
 
-      await this.ffmpeg!.exec([
-        "-i",
-        inputFilename,
-        "-vn", // No video
-        "-acodec",
-        "pcm_f32le", // 32-bit float PCM
-        "-ar",
-        "48000", // 48kHz sample rate
-        "-ac",
-        "2", // Stereo
+      const args = ["-i", inputFilename];
+      if (streamIndex !== undefined) {
+        args.push("-map", `0:a:${streamIndex}`);
+      } else {
+        args.push("-vn");
+      }
+      args.push(
+        "-acodec", "pcm_f32le",
+        "-ar", "48000",
+        "-ac", "2",
         outputFilename,
-      ]);
+      );
+
+      await this.ffmpeg!.exec(args);
 
       const data = await this.ffmpeg!.readFile(outputFilename);
       return new Blob([data.buffer as ArrayBuffer], { type: "audio/wav" });
     } finally {
+      this.removeProgressTracking();
       await this.cleanupFiles([inputFilename, outputFilename]);
     }
   }
@@ -446,6 +455,70 @@ export class FFmpegFallback {
         hasAudio: true,
       };
     } finally {
+      await this.cleanupFiles([inputFilename]);
+    }
+  }
+
+  async probeAudioStreams(file: File | Blob): Promise<AudioProbeResult> {
+    await this.load();
+    this.ensureLoaded();
+
+    const inputFilename = `probe_${Date.now()}`;
+    const logLines: string[] = [];
+
+    const logHandler = (data: { message?: string }) => {
+      if (data.message) {
+        logLines.push(data.message);
+      }
+    };
+
+    try {
+      const inputData = await this.fileToUint8Array(file);
+      await this.ffmpeg!.writeFile(inputFilename, inputData);
+
+      this.ffmpeg!.on("log", logHandler);
+
+      try {
+        await this.ffmpeg!.exec(["-i", inputFilename, "-hide_banner"]);
+      } catch {
+        // FFmpeg exits with error code when no output specified — expected
+      }
+
+      this.ffmpeg!.off("log", logHandler);
+
+      const streams: AudioStreamInfo[] = [];
+      const streamRegex = /Stream #\d+:(\d+).*?: Audio: (\w+)/;
+      const sampleRateRegex = /(\d+) Hz/;
+      const channelRegex = /(mono|stereo|5\.1|7\.1|(\d+) channels)/;
+
+      for (const line of logLines) {
+        const streamMatch = line.match(streamRegex);
+        if (!streamMatch) continue;
+
+        const index = parseInt(streamMatch[1], 10);
+        const codec = streamMatch[2];
+
+        const srMatch = line.match(sampleRateRegex);
+        const sampleRate = srMatch ? parseInt(srMatch[1], 10) : 0;
+
+        const chMatch = line.match(channelRegex);
+        let channels = 2;
+        let channelLayout = "stereo";
+        if (chMatch) {
+          channelLayout = chMatch[1];
+          if (channelLayout === "mono") channels = 1;
+          else if (channelLayout === "stereo") channels = 2;
+          else if (channelLayout === "5.1") channels = 6;
+          else if (channelLayout === "7.1") channels = 8;
+          else if (chMatch[2]) channels = parseInt(chMatch[2], 10);
+        }
+
+        streams.push({ index, codec, sampleRate, channels, channelLayout });
+      }
+
+      return { audioStreamCount: streams.length, streams };
+    } finally {
+      this.ffmpeg!.off("log", logHandler);
       await this.cleanupFiles([inputFilename]);
     }
   }

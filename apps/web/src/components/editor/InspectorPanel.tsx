@@ -1,190 +1,153 @@
-import React, { useCallback, useMemo, useState } from "react";
-import { ChevronDown, Zap, Captions, Loader2 } from "lucide-react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Captions, Shuffle } from "@/icons/lucide-compat";
 import { useProjectStore } from "../../stores/project-store";
+import { useTimelineStore } from "../../stores/timeline-store";
 import { useUIStore } from "../../stores/ui-store";
 import { useEngineStore } from "../../stores/engine-store";
-import type { Transform, FitMode, Clip } from "@openreel/core";
+import type { Transform, EditingTemplatePrimitive } from "@openreel/core";
 import {
   ChromaKeyEngine,
-  getTranscriptionService,
   initializeTranscriptionService,
   type WhisperTranscriptionProgress,
   type CaptionAnimationStyle,
   CAPTION_ANIMATION_STYLES,
   getAnimationStyleDisplayName,
-  getParticleEngine,
-  type ParticleEffect,
-  type ParticleConfig,
 } from "@openreel/core";
-import {
-  VideoEffectsSection,
-  GreenScreenSection,
-  PiPSection,
-  MaskSection,
-  ColorGradingSection,
-  AudioEffectsSection,
-  TextSection,
-  TextAnimationSection,
-  ShapeSection,
-  SVGSection,
-  KeyframesSection,
-  BlendingSection,
-  Transform3DSection,
-  MotionTrackingSection,
-  AudioDuckingSection,
-  NestedSequenceSection,
-  AdjustmentLayerSection,
-  ClipTransitionSection,
-  BackgroundRemovalSection,
-  AutoReframeSection,
-  AutoCutSilenceSection,
-  CropSection,
-  SpeedSection,
-  MotionPresetsPanel,
-  EmphasisAnimationSection,
-  MotionPathSection,
-  ParticleEffectsSection,
-  AudioTextSyncPanel,
-  AlignmentSection,
-} from "./inspector";
-import { OPENREEL_TTS_URL } from "../../config/api-endpoints";
+import { OPENREEL_TRANSCRIBE_URL } from "../../config/api-endpoints";
+import { mergeEditingTemplateControlValues } from "./panels/EditingTemplateControls";
 import {
   getAudioBridgeEffects,
   initializeAudioBridgeEffects,
-  DEFAULT_EQ_BANDS,
+  DEFAULT_NOISE_REDUCTION,
 } from "../../bridges/audio-bridge-effects";
+import { toast } from "../../stores/notification-store";
 import {
-  Input,
-  LabeledSlider,
-  Switch,
-  Select,
-  SelectTrigger,
-  SelectValue,
-  SelectContent,
-  SelectItem,
-  SelectGroup,
-  SelectLabel,
-} from "@openreel/ui";
+  FONT_CATEGORIES,
+  FONT_FILE_ACCEPT,
+  registerCustomFont,
+  useCustomFonts,
+} from "./inspector/font-options";
+import { getNoiseReductionPreset } from "./inspector/noise-reduction-presets";
+import { ToolcraftButton as Button } from "@openreel/ui";
+import { ToolcraftCard as Card } from "@openreel/ui";
+import { ToolcraftFileDropControl as FileInput } from "@openreel/ui";
+import { ToolcraftNumberInputControl } from "@openreel/ui";
+import { ToolcraftSelectableCard as SelectableCard } from "@openreel/ui";
+import { ToolcraftSelectControl as Selector } from "@openreel/ui";
+import { ToolcraftText as Text } from "@openreel/ui";
+import { ToolcraftTextAreaControl } from "@openreel/ui";
+import { ColorSelector } from "../../motion/components/primitives";
+import {
+  getTabIdsForClipType,
+  type InspectorClipType,
+} from "./inspector/clip-tabs.config";
+import { InspectorClipHeader } from "./inspector/shell/InspectorClipHeader";
+import { InspectorTabErrorBoundary } from "./inspector/shell/InspectorTabErrorBoundary";
+import { InspectorSection } from "./inspector/shell/InspectorSection";
+import { ColorTab } from "./inspector/tabs/ColorTab";
+import { AudioTab } from "./inspector/tabs/AudioTab";
+import { TransformTab } from "./inspector/tabs/TransformTab";
+import { SpeedTab } from "./inspector/tabs/SpeedTab";
+import { AnimateTab } from "./inspector/tabs/AnimateTab";
+import { StyleTab } from "./inspector/tabs/StyleTab";
+import { EffectsTab } from "./inspector/tabs/EffectsTab";
+import { AiTab } from "./inspector/tabs/AiTab";
+import { TransitionInspector } from "./inspector/TransitionInspector";
+import { MultiClipInspector } from "./inspector/MultiClipInspector";
 
 // Initialize engines as singletons
 const chromaKeyEngine = new ChromaKeyEngine({ width: 1920, height: 1080 });
 
-const Section: React.FC<{
-  title: string;
-  defaultOpen?: boolean;
-  sectionId?: string;
-  children: React.ReactNode;
-}> = ({ title, defaultOpen = false, sectionId, children }) => {
-  const [isOpen, setIsOpen] = React.useState(defaultOpen);
+const Section = InspectorSection;
 
-  return (
-    <div className="mb-6 transition-all" data-section-id={sectionId}>
-      <button
-        onClick={() => setIsOpen(!isOpen)}
-        className="flex items-center gap-2 text-text-secondary hover:text-text-primary transition-colors mb-3 w-full group"
-      >
-        <ChevronDown
-          size={12}
-          className={`transition-transform duration-200 ${
-            isOpen ? "" : "-rotate-90"
-          } text-text-muted group-hover:text-text-primary`}
-        />
-        <span className="text-xs font-medium">{title}</span>
-      </button>
-      {isOpen && (
-        <div className="animate-in slide-in-from-top-2 duration-200">
-          {children}
-        </div>
-      )}
-    </div>
+const componentToHex = (value: number): string =>
+  Math.max(0, Math.min(255, Math.round(value)))
+    .toString(16)
+    .padStart(2, "0");
+
+const cssColorToHex = (value: string | undefined, fallback: string): string => {
+  if (!value) return fallback;
+  const trimmed = value.trim();
+  if (/^#([0-9a-f]{3}|[0-9a-f]{6})$/i.test(trimmed)) {
+    if (trimmed.length === 4) {
+      const [, r, g, b] = trimmed;
+      return `#${r}${r}${g}${g}${b}${b}`.toLowerCase();
+    }
+    return trimmed.toLowerCase();
+  }
+
+  const rgba = trimmed.match(
+    /^rgba?\(\s*([\d.]+)\s*,\s*([\d.]+)\s*,\s*([\d.]+)(?:\s*,\s*([\d.]+))?\s*\)$/i,
   );
+  if (!rgba) return fallback;
+
+  return `#${componentToHex(Number(rgba[1]))}${componentToHex(
+    Number(rgba[2]),
+  )}${componentToHex(Number(rgba[3]))}`;
+};
+
+const cssColorAlpha = (
+  value: string | undefined,
+  fallback: "0" | "0.5" | "0.7" | "1" = "0.7",
+): "0" | "0.5" | "0.7" | "1" => {
+  const alpha = value?.match(/rgba?\([^,]+,[^,]+,[^,]+,\s*([\d.]+)\s*\)/i)?.[1];
+  if (alpha === "0" || alpha === "0.5" || alpha === "0.7" || alpha === "1") {
+    return alpha;
+  }
+  return fallback;
+};
+
+const rgbaFromHex = (hex: string, alpha: string): string => {
+  const value = cssColorToHex(hex, "#000000");
+  const r = parseInt(value.slice(1, 3), 16);
+  const g = parseInt(value.slice(3, 5), 16);
+  const b = parseInt(value.slice(5, 7), 16);
+  return `rgba(${r}, ${g}, ${b}, ${alpha})`;
 };
 
 const EmptyState: React.FC = () => (
-  <div className="flex-1 flex flex-col items-center justify-center p-8 text-center opacity-50">
-    <p className="text-sm text-text-secondary mb-2">No selection</p>
-    <p className="text-xs text-text-muted">
+  <div className="flex-1 flex flex-col items-center justify-center p-10 text-center">
+    <Text type="body" weight="semibold" display="block" className="mb-1.5 text-sm text-fg">
+      No selection
+    </Text>
+    <Text type="supporting" display="block" className="text-xs text-fg-muted">
       Select a clip to view its properties
-    </p>
+    </Text>
   </div>
 );
 
-const ParticleEffectsSectionWrapper: React.FC<{
-  clipId: string;
-  clipDuration: number;
-  clipStartTime: number;
-}> = ({ clipId, clipDuration, clipStartTime }) => {
-  const [updateTrigger, setUpdateTrigger] = React.useState(0);
-  const particleEngine = React.useMemo(() => getParticleEngine(), []);
-
-  const effects = React.useMemo(() => {
-    return particleEngine.getEffectsForClip(clipId);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [clipId, particleEngine, updateTrigger]);
-
-  const handleAddEffect = React.useCallback(
-    (effect: ParticleEffect) => {
-      particleEngine.addEffect(effect);
-      setUpdateTrigger((v) => v + 1);
-    },
-    [particleEngine]
-  );
-
-  const handleUpdateEffect = React.useCallback(
-    (effectId: string, config: Partial<ParticleConfig>) => {
-      particleEngine.updateEffect(effectId, config);
-      setUpdateTrigger((v) => v + 1);
-    },
-    [particleEngine]
-  );
-
-  const handleRemoveEffect = React.useCallback(
-    (effectId: string) => {
-      particleEngine.removeEffect(effectId);
-      setUpdateTrigger((v) => v + 1);
-    },
-    [particleEngine]
-  );
-
-  const handleToggleEffect = React.useCallback(
-    (effectId: string, enabled: boolean) => {
-      particleEngine.toggleEffect(effectId, enabled);
-      setUpdateTrigger((v) => v + 1);
-    },
-    [particleEngine]
-  );
-
-  const handleUpdateTiming = React.useCallback(
-    (effectId: string, startTime: number, duration: number) => {
-      particleEngine.updateEffectTiming(effectId, startTime, duration);
-      setUpdateTrigger((v) => v + 1);
-    },
-    [particleEngine]
-  );
-
-  return (
-    <ParticleEffectsSection
-      clipId={clipId}
-      clipDuration={clipDuration}
-      clipStartTime={clipStartTime}
-      effects={effects}
-      onAddEffect={handleAddEffect}
-      onUpdateEffect={handleUpdateEffect}
-      onRemoveEffect={handleRemoveEffect}
-      onToggleEffect={handleToggleEffect}
-      onUpdateTiming={handleUpdateTiming}
-    />
-  );
-};
-
 export const InspectorPanel: React.FC = () => {
   // Stores
-  const { getClip, getMediaItem, addSubtitle, updateSubtitle, getSubtitle } =
-    useProjectStore();
+  const {
+    getClip,
+    getClipTransition,
+    updateClipTransition,
+    removeClipTransition,
+    getMediaItem,
+    addSubtitle,
+    importSRT,
+    updateSubtitle,
+    getSubtitle,
+    getEditingTemplate,
+    updateEditingTemplateApplication,
+    removeEditingTemplateApplication,
+  } = useProjectStore();
   const project = useProjectStore((state) => state.project);
-  const { getSelectedClipIds } = useUIStore();
+  const { getSelectedClipIds, clearSelection } = useUIStore();
   const selectedItems = useUIStore((state) => state.selectedItems);
+  const effectApplicationClipId = useUIStore(
+    (state) => state.effectApplicationClipId,
+  );
+  const startEffectApplication = useUIStore(
+    (state) => state.startEffectApplication,
+  );
+  const finishEffectApplication = useUIStore(
+    (state) => state.finishEffectApplication,
+  );
   const selectedClipIds = getSelectedClipIds();
+  const pausePlayback = useTimelineStore((state) => state.pause);
+  const lockPlayback = useTimelineStore((state) => state.lockPlayback);
+  const unlockPlayback = useTimelineStore((state) => state.unlockPlayback);
   const getTitleEngine = useEngineStore((state) => state.getTitleEngine);
   const getGraphicsEngine = useEngineStore((state) => state.getGraphicsEngine);
 
@@ -192,8 +155,20 @@ export const InspectorPanel: React.FC = () => {
   const [transcriptionProgress, setTranscriptionProgress] =
     useState<WhisperTranscriptionProgress | null>(null);
   const [isTranscribing, setIsTranscribing] = useState(false);
+  const [targetLanguage, setTargetLanguage] = useState("none");
   const [defaultAnimationStyle, setDefaultAnimationStyle] =
     useState<CaptionAnimationStyle>("word-highlight");
+  const [expandedRecipeApplicationId, setExpandedRecipeApplicationId] =
+    useState<string | null>(null);
+  const [recipeControlValues, setRecipeControlValues] = useState<
+    Record<string, Record<string, EditingTemplatePrimitive>>
+  >({});
+  const srtInputRef = useRef<HTMLInputElement>(null);
+  const customFonts = useCustomFonts();
+
+  useEffect(() => {
+    setExpandedRecipeApplicationId(null);
+  }, [selectedClipIds.join("|")]);
 
   // Check if a subtitle is selected
   const selectedSubtitleId = useMemo(() => {
@@ -208,12 +183,36 @@ export const InspectorPanel: React.FC = () => {
     return getSubtitle(selectedSubtitleId) || null;
   }, [selectedSubtitleId, getSubtitle, project.timeline.subtitles]);
 
+  const selectedTransitionId = useMemo(() => {
+    return selectedItems.find((item) => item.type === "transition")?.id ?? null;
+  }, [selectedItems]);
+
+  const selectedTransition = useMemo(() => {
+    if (!selectedTransitionId) return null;
+    return getClipTransition(selectedTransitionId) ?? null;
+  }, [selectedTransitionId, getClipTransition, project.modifiedAt]);
+
+  const transitionClipA = useMemo(
+    () => (selectedTransition ? getClip(selectedTransition.clipAId) ?? null : null),
+    [selectedTransition, getClip, project.modifiedAt],
+  );
+  const transitionClipB = useMemo(
+    () =>
+      selectedTransition?.clipBId
+        ? getClip(selectedTransition.clipBId) ?? null
+        : null,
+    [selectedTransition, getClip, project.modifiedAt],
+  );
+
+  const selectedTimelineClip = useMemo(() => {
+    if (selectedClipIds.length !== 1) return null;
+    return getClip(selectedClipIds[0]) || null;
+  }, [getClip, project.modifiedAt, selectedClipIds]);
+
   // Get selected clip (check regular clips, text clips, and shape clips)
   const selectedClip = useMemo(() => {
     if (selectedClipIds.length !== 1) return null;
     const clipId = selectedClipIds[0];
-    const regularClip = getClip(clipId);
-    if (regularClip) return regularClip;
     const titleEngine = getTitleEngine();
     const textClip = titleEngine?.getTextClip(clipId);
     if (textClip) {
@@ -300,7 +299,7 @@ export const InspectorPanel: React.FC = () => {
         trackId: stickerClip.trackId,
       };
     }
-    return null;
+    return getClip(clipId) ?? null;
   }, [
     selectedClipIds,
     getClip,
@@ -324,14 +323,41 @@ export const InspectorPanel: React.FC = () => {
   const updateClipTransform = useProjectStore(
     (state) => state.updateClipTransform,
   );
+  const updateTextTransform = useProjectStore(
+    (state) => state.updateTextTransform,
+  );
+  const updateShapeTransform = useProjectStore(
+    (state) => state.updateShapeTransform,
+  );
 
   // Transform handlers
   const handleTransformChange = useCallback(
     (changes: Partial<Transform>) => {
       if (!selectedClip) return;
-      updateClipTransform(selectedClip.id, changes);
+      const titleEngine = getTitleEngine();
+      const graphicsEngine = getGraphicsEngine();
+      if (titleEngine?.getTextClip(selectedClip.id)) {
+        updateTextTransform(selectedClip.id, changes);
+        return;
+      }
+      if (
+        graphicsEngine?.getShapeClip(selectedClip.id) ||
+        graphicsEngine?.getSVGClip(selectedClip.id) ||
+        graphicsEngine?.getStickerClip(selectedClip.id)
+      ) {
+        updateShapeTransform(selectedClip.id, changes);
+        return;
+      }
+      void updateClipTransform(selectedClip.id, changes);
     },
-    [selectedClip, updateClipTransform],
+    [
+      getGraphicsEngine,
+      getTitleEngine,
+      selectedClip,
+      updateClipTransform,
+      updateShapeTransform,
+      updateTextTransform,
+    ],
   );
 
   // Chroma Key handlers using ChromaKeyEngine
@@ -370,69 +396,179 @@ export const InspectorPanel: React.FC = () => {
     [selectedClip],
   );
 
-  const { addVideoEffect, updateVideoEffect } = useProjectStore();
-
-  const handleRemoveBackground = useCallback(() => {
-    if (!selectedClip) return;
-    chromaKeyEngine.enableChromaKey(selectedClip.id);
-    chromaKeyEngine.setKeyColor(selectedClip.id, { r: 0, g: 1, b: 0 });
-    chromaKeyEngine.setTolerance(selectedClip.id, 0.35);
-    forceUpdate();
-  }, [selectedClip]);
+  const {
+    addVideoEffect,
+    updateVideoEffect,
+    getAudioEffects,
+    updateAudioEffect,
+    toggleAudioEffect,
+  } = useProjectStore();
 
   const [isEnhancingAudio, setIsEnhancingAudio] = useState(false);
   const [audioEnhanced, setAudioEnhanced] = useState(false);
+  const isApplyingSelectedClipEffect =
+    effectApplicationClipId !== null && effectApplicationClipId === selectedClip?.id;
+
+  const waitForEffectApplicationPaint = useCallback(
+    () =>
+      new Promise<void>((resolve) => {
+        requestAnimationFrame(() => {
+          requestAnimationFrame(() => resolve());
+        });
+      }),
+    [],
+  );
+
+  const applyClipEffectWithPlaybackLock = useCallback(
+    async (
+      clipId: string,
+      label: string,
+      apply: () => void | Promise<void>,
+    ) => {
+      pausePlayback();
+      lockPlayback(label);
+      startEffectApplication(clipId, label);
+
+      try {
+        await waitForEffectApplicationPaint();
+        await apply();
+        window.dispatchEvent(new CustomEvent("openreel:preview-invalidate"));
+        await waitForEffectApplicationPaint();
+      } finally {
+        finishEffectApplication();
+        unlockPlayback();
+      }
+    },
+    [
+      finishEffectApplication,
+      lockPlayback,
+      pausePlayback,
+      startEffectApplication,
+      unlockPlayback,
+      waitForEffectApplicationPaint,
+    ],
+  );
+
+  const handleRemoveBackground = useCallback(() => {
+    if (!selectedClip) return;
+    void applyClipEffectWithPlaybackLock(
+      selectedClip.id,
+      "Applying background removal",
+      () => {
+        chromaKeyEngine.enableChromaKey(selectedClip.id);
+        chromaKeyEngine.setKeyColor(selectedClip.id, { r: 0, g: 1, b: 0 });
+        chromaKeyEngine.setTolerance(selectedClip.id, 0.35);
+        forceUpdate();
+      },
+    );
+  }, [applyClipEffectWithPlaybackLock, forceUpdate, selectedClip]);
 
   const handleEnhanceAudio = useCallback(async () => {
     if (!selectedClip) return;
     setIsEnhancingAudio(true);
     try {
-      await initializeAudioBridgeEffects();
-      const bridge = getAudioBridgeEffects();
-      const speechEQBands = DEFAULT_EQ_BANDS.map((band, i) => {
-        let gain = 0;
-        if (i === 0) gain = -3;
-        if (i === 1) gain = 2;
-        if (i === 2) gain = 4;
-        if (i === 3) gain = 3;
-        if (i === 4) gain = -2;
-        return { ...band, gain };
-      });
-      const eqResult = bridge.applyEQ(selectedClip.id, speechEQBands);
-      const compResult = bridge.applyCompressor(selectedClip.id, {
-        threshold: -18,
-        ratio: 3,
-        attack: 0.005,
-        release: 0.15,
-      });
-      if (eqResult.success && compResult.success) {
-        setAudioEnhanced(true);
-        setTimeout(() => setAudioEnhanced(false), 2000);
-      }
-      forceUpdate();
+      await applyClipEffectWithPlaybackLock(
+        selectedClip.id,
+        "Applying audio cleanup",
+        async () => {
+          await initializeAudioBridgeEffects();
+          const bridge = getAudioBridgeEffects();
+          const noiseCleanupConfig = {
+            ...DEFAULT_NOISE_REDUCTION,
+            ...getNoiseReductionPreset("speech").config,
+          };
+
+          const existingNoiseReduction = getAudioEffects(selectedClip.id).find(
+            (effect) => effect.type === "noiseReduction",
+          );
+
+          if (existingNoiseReduction) {
+            await updateAudioEffect(
+              selectedClip.id,
+              existingNoiseReduction.id,
+              noiseCleanupConfig as unknown as Record<string, unknown>,
+            );
+            await toggleAudioEffect(
+              selectedClip.id,
+              existingNoiseReduction.id,
+              true,
+            );
+          } else {
+            const result = bridge.applyNoiseReduction(
+              selectedClip.id,
+              noiseCleanupConfig,
+            );
+
+            if (!result.success) {
+              throw new Error(result.error ?? "Failed to apply noise cleanup");
+            }
+          }
+
+          setAudioEnhanced(true);
+          setTimeout(() => setAudioEnhanced(false), 2000);
+          toast.success(
+            "Noise cleanup applied",
+            "Fine-tune or switch presets in Background Noise Removal.",
+          );
+
+          forceUpdate();
+        },
+      );
     } catch (error) {
       console.error("Failed to enhance audio:", error);
+      toast.error(
+        "Could not clean up audio",
+        error instanceof Error
+          ? error.message
+          : "Noise cleanup could not be applied to this clip.",
+      );
     } finally {
       setIsEnhancingAudio(false);
     }
-  }, [selectedClip, forceUpdate]);
+  }, [
+    applyClipEffectWithPlaybackLock,
+    selectedClip,
+    forceUpdate,
+    getAudioEffects,
+    toggleAudioEffect,
+    updateAudioEffect,
+  ]);
 
-  const handleAutoColor = useCallback(() => {
+  const handleAutoColor = useCallback(async () => {
     if (!selectedClip) return;
-    addVideoEffect(selectedClip.id, "saturation");
-    addVideoEffect(selectedClip.id, "contrast");
-    addVideoEffect(selectedClip.id, "brightness");
-    const effects = useProjectStore.getState().getVideoEffects(selectedClip.id);
-    const satEffect = effects.find((e) => e.type === "saturation");
-    const contEffect = effects.find((e) => e.type === "contrast");
-    const brightEffect = effects.find((e) => e.type === "brightness");
-    if (satEffect)
-      updateVideoEffect(selectedClip.id, satEffect.id, { value: 1.15 });
-    if (contEffect)
-      updateVideoEffect(selectedClip.id, contEffect.id, { value: 1.1 });
-    if (brightEffect)
-      updateVideoEffect(selectedClip.id, brightEffect.id, { value: 5 });
-  }, [selectedClip, addVideoEffect, updateVideoEffect]);
+    await applyClipEffectWithPlaybackLock(
+      selectedClip.id,
+      "Applying auto color",
+      async () => {
+        const satEffect = await addVideoEffect(selectedClip.id, "saturation");
+        const contEffect = await addVideoEffect(selectedClip.id, "contrast");
+        const brightEffect = await addVideoEffect(
+          selectedClip.id,
+          "brightness",
+        );
+        if (satEffect) {
+          await updateVideoEffect(selectedClip.id, satEffect.id, {
+            value: 1.15,
+          });
+        }
+        if (contEffect) {
+          await updateVideoEffect(selectedClip.id, contEffect.id, {
+            value: 1.1,
+          });
+        }
+        if (brightEffect) {
+          await updateVideoEffect(selectedClip.id, brightEffect.id, {
+            value: 5,
+          });
+        }
+      },
+    );
+  }, [
+    addVideoEffect,
+    applyClipEffectWithPlaybackLock,
+    selectedClip,
+    updateVideoEffect,
+  ]);
 
   const handleGenerateSubtitles = useCallback(async () => {
     if (!selectedClip || isTranscribing) return;
@@ -451,12 +587,10 @@ export const InspectorPanel: React.FC = () => {
     });
 
     try {
-      let transcriptionService = getTranscriptionService();
-      if (!transcriptionService) {
-        transcriptionService = initializeTranscriptionService({
-          apiEndpoint: OPENREEL_TTS_URL,
-        });
-      }
+      const transcriptionService = initializeTranscriptionService({
+        apiEndpoint: `${OPENREEL_TRANSCRIBE_URL}/transcribe`,
+        targetLanguage: targetLanguage !== "none" ? targetLanguage : undefined,
+      });
 
       const regularClip = getClip(selectedClip.id);
       if (!regularClip) {
@@ -506,7 +640,58 @@ export const InspectorPanel: React.FC = () => {
     getClip,
     addSubtitle,
     defaultAnimationStyle,
+    targetLanguage,
   ]);
+
+  const handleSRTImport = useCallback(
+    async (event: React.ChangeEvent<HTMLInputElement>) => {
+      const file = event.target.files?.[0];
+      if (!file) return;
+
+      try {
+        const srtContent = await file.text();
+        const result = await importSRT(srtContent);
+
+        if (result.success) {
+          if (result.errors.length > 0) {
+            toast.warning(
+              "SRT imported with warnings",
+              `${result.errors.length} subtitle segment(s) were skipped.`,
+            );
+          } else {
+            toast.success("SRT imported", "Subtitles were added to the Captions track.");
+          }
+        } else {
+          toast.error("SRT import failed", result.errors[0] || "No valid subtitles found.");
+        }
+      } catch {
+        toast.error("SRT import failed", "Could not read the selected subtitle file.");
+      } finally {
+        event.target.value = "";
+      }
+    },
+    [importSRT],
+  );
+
+  const handleSubtitleFontUpload = useCallback(
+    async (file: File) => {
+      if (!file || !selectedSubtitle) return;
+
+      const result = await registerCustomFont(file);
+      if (!result.success) {
+        toast.error("Font upload failed", result.error ?? "Unknown error.");
+      } else {
+        updateSubtitle(selectedSubtitle.id, {
+          style: {
+            ...(selectedSubtitle.style || {}),
+            fontFamily: result.fontFamily,
+          } as typeof selectedSubtitle.style,
+        });
+        toast.success("Custom font uploaded", `${result.fontFamily} is ready to use.`);
+      }
+    },
+    [selectedSubtitle, updateSubtitle],
+  );
 
   // Default transform
   const defaultTransform: Transform = {
@@ -585,12 +770,117 @@ export const InspectorPanel: React.FC = () => {
   /**
    * Determine which sections to show based on clip type
    */
-  const showVideoEffects = clipType === "video" || clipType === "image";
+  const showVideoEffects =
+    clipType === "video" ||
+    clipType === "image" ||
+    clipType === "text" ||
+    clipType === "shape" ||
+    clipType === "svg" ||
+    clipType === "sticker";
   const showColorGrading = clipType === "video" || clipType === "image";
   const showAudioEffects = clipType === "video" || clipType === "audio";
   const showTextSection = clipType === "text";
   const showShapeSection = clipType === "shape";
   const showSVGSection = clipType === "svg";
+  const selectedNoiseReductionEffect = selectedTimelineClip?.audioEffects?.find(
+    (effect) => effect.type === "noiseReduction",
+  );
+  const noiseReductionSectionTitle = selectedNoiseReductionEffect
+    ? selectedNoiseReductionEffect.enabled
+      ? "Background Noise Removal (Active)"
+      : "Background Noise Removal (Configured)"
+    : "Background Noise Removal";
+  const appliedEditingTemplates =
+    selectedTimelineClip?.metadata?.appliedTemplates || [];
+  const handleRecipeControlChange = useCallback(
+    (
+      applicationId: string,
+      controlId: string,
+      value: EditingTemplatePrimitive,
+    ) => {
+      setRecipeControlValues((current) => ({
+        ...current,
+        [applicationId]: {
+          ...(current[applicationId] || {}),
+          [controlId]: value,
+        },
+      }));
+    },
+    [],
+  );
+  const handleToggleRecipeControls = useCallback(
+    (applicationId: string, templateId: string, controlValues?: Record<string, unknown>) => {
+      const template = getEditingTemplate(templateId);
+      if (!template || !template.controls || template.controls.length === 0) {
+        return;
+      }
+
+      setExpandedRecipeApplicationId((current) =>
+        current === applicationId ? null : applicationId,
+      );
+      setRecipeControlValues((current) =>
+        current[applicationId]
+          ? current
+          : {
+              ...current,
+              [applicationId]: mergeEditingTemplateControlValues(
+                template,
+                controlValues,
+              ),
+            },
+      );
+    },
+    [getEditingTemplate],
+  );
+  const handleResetRecipeControls = useCallback(
+    (applicationId: string, templateId: string, controlValues?: Record<string, unknown>) => {
+      const template = getEditingTemplate(templateId);
+      if (!template) {
+        return;
+      }
+
+      setRecipeControlValues((current) => ({
+        ...current,
+        [applicationId]: mergeEditingTemplateControlValues(template, controlValues),
+      }));
+    },
+    [getEditingTemplate],
+  );
+  const handleUpdateRecipeControls = useCallback(
+    (applicationId: string, templateId: string, controlValues?: Record<string, unknown>) => {
+      if (!selectedTimelineClip) {
+        return;
+      }
+
+      const template = getEditingTemplate(templateId);
+      if (!template) {
+        toast.error("Recipe unavailable", "This recipe definition is no longer available.");
+        return;
+      }
+
+      const nextControlValues =
+        recipeControlValues[applicationId] ||
+        mergeEditingTemplateControlValues(template, controlValues);
+      const updated = updateEditingTemplateApplication(
+        selectedTimelineClip.id,
+        applicationId,
+        nextControlValues,
+      );
+
+      if (!updated) {
+        toast.error("Could not update recipe", "The recipe controls could not be saved for this clip.");
+        return;
+      }
+
+      toast.success("Recipe updated", `${template.name} was updated on this clip.`);
+    },
+    [
+      getEditingTemplate,
+      recipeControlValues,
+      selectedTimelineClip,
+      updateEditingTemplateApplication,
+    ],
+  );
   const showVideoControls = clipType === "video" || clipType === "image";
   const showTransformControls =
     clipType === "video" ||
@@ -600,629 +890,211 @@ export const InspectorPanel: React.FC = () => {
     clipType === "svg" ||
     clipType === "sticker";
 
+  const tabIds = useMemo(
+    () => getTabIdsForClipType(clipType as InspectorClipType | null),
+    [clipType],
+  );
+
   return (
     <div
       data-tour="inspector"
-      className="w-80 bg-background-secondary border-l border-border flex flex-col overflow-y-auto h-full custom-scrollbar"
+      className="w-full min-w-0 bg-bg-1 flex flex-col h-full overflow-hidden"
     >
-      <div className="p-5">
-        <h3 className="text-sm font-bold text-text-primary mb-5 tracking-tight">
-          Inspector
-        </h3>
+      {selectedClip && tabIds.length > 0 && (
+        <InspectorClipHeader
+          name={
+            project.mediaLibrary.items.find(
+              (m) => m.id === selectedClip.mediaId,
+            )?.name ??
+            (clipType
+              ? clipType.charAt(0).toUpperCase() + clipType.slice(1)
+              : "Clip")
+          }
+          durationSeconds={selectedClip.duration}
+          typeLabel={clipType ?? "clip"}
+        />
+      )}
 
-        {selectedClip ? (
-          <>
-            {/* Clip Info */}
-            <div className="mb-4 p-3 bg-background-tertiary rounded-lg border border-border">
-              <p className="text-xs text-text-primary font-medium truncate">
-                {selectedClip.id.substring(0, 20)}...
-              </p>
-              <p className="text-[10px] text-text-muted">
-                Duration: {selectedClip.duration.toFixed(2)}s
-              </p>
+      <div className="overflow-y-auto flex-1 min-h-0 custom-scrollbar">
+      <div className="py-[18px] px-5">
+        {selectedClipIds.length > 1 ? (
+          <MultiClipInspector clipIds={selectedClipIds} />
+        ) : selectedClip ? (
+          <InspectorTabErrorBoundary key={clipId}>
+            <div className="space-y-4">
+              {tabIds.includes("transform") && (
+                <TransformTab
+                  clipId={clipId}
+                  clipType={clipType}
+                  selectedClip={selectedClip}
+                  showTransformControls={showTransformControls}
+                  showVideoControls={showVideoControls}
+                  transform={transform}
+                  canvasWidth={project.settings.width}
+                  canvasHeight={project.settings.height}
+                  handleTransformChange={handleTransformChange}
+                />
+              )}
+
+              {tabIds.includes("style") && (
+                <StyleTab
+                  clipId={clipId}
+                  showTextSection={showTextSection}
+                  showShapeSection={showShapeSection}
+                  showSVGSection={showSVGSection}
+                />
+              )}
+
+              {tabIds.includes("color") && (
+                <ColorTab clipId={clipId} showColorGrading={showColorGrading} />
+              )}
+
+              {tabIds.includes("effects") && (
+                <EffectsTab
+                  clipId={clipId}
+                  clipType={clipType}
+                  selectedClip={selectedClip}
+                  selectedTimelineClip={selectedTimelineClip}
+                  showVideoControls={showVideoControls}
+                  showVideoEffects={showVideoEffects}
+                  showTextSection={showTextSection}
+                  appliedEditingTemplates={appliedEditingTemplates}
+                  getEditingTemplate={getEditingTemplate}
+                  removeEditingTemplateApplication={removeEditingTemplateApplication}
+                  expandedRecipeApplicationId={expandedRecipeApplicationId}
+                  setExpandedRecipeApplicationId={setExpandedRecipeApplicationId}
+                  recipeControlValues={recipeControlValues}
+                  setRecipeControlValues={setRecipeControlValues}
+                  handleRecipeControlChange={handleRecipeControlChange}
+                  handleToggleRecipeControls={handleToggleRecipeControls}
+                  handleResetRecipeControls={handleResetRecipeControls}
+                  handleUpdateRecipeControls={handleUpdateRecipeControls}
+                  chromaKeyEnabled={chromaKeyEnabled}
+                  keyColor={keyColor}
+                  tolerance={tolerance}
+                  handleChromaKeyToggle={handleChromaKeyToggle}
+                  handleKeyColorChange={handleKeyColorChange}
+                  handleToleranceChange={handleToleranceChange}
+                />
+              )}
+
+              {tabIds.includes("audio") && (
+                <AudioTab
+                  clipId={clipId}
+                  clipType={clipType}
+                  showAudioEffects={showAudioEffects}
+                  noiseReductionSectionTitle={noiseReductionSectionTitle}
+                  selectedNoiseReductionEffect={selectedNoiseReductionEffect}
+                />
+              )}
+
+              {tabIds.includes("speed") && (
+                <SpeedTab
+                  showVideoControls={showVideoControls}
+                  selectedClip={selectedClip}
+                />
+              )}
+
+              {tabIds.includes("animate") && (
+                <AnimateTab
+                  clipId={clipId}
+                  clipType={clipType}
+                  showTextSection={showTextSection}
+                />
+              )}
+
+              {tabIds.includes("ai") && (
+                <AiTab
+                  clipId={clipId}
+                  clipType={clipType}
+                  showVideoControls={showVideoControls}
+                  showAudioEffects={showAudioEffects}
+                  showVideoEffects={showVideoEffects}
+                  transcriptionProgress={transcriptionProgress}
+                  isTranscribing={isTranscribing}
+                  targetLanguage={targetLanguage}
+                  setTargetLanguage={setTargetLanguage}
+                  defaultAnimationStyle={defaultAnimationStyle}
+                  setDefaultAnimationStyle={setDefaultAnimationStyle}
+                  handleGenerateSubtitles={handleGenerateSubtitles}
+                  handleSRTImport={handleSRTImport}
+                  srtInputRef={srtInputRef}
+                  handleRemoveBackground={handleRemoveBackground}
+                  handleEnhanceAudio={handleEnhanceAudio}
+                  handleAutoColor={handleAutoColor}
+                  isEnhancingAudio={isEnhancingAudio}
+                  audioEnhanced={audioEnhanced}
+                  isApplyingSelectedClipEffect={isApplyingSelectedClipEffect}
+                />
+              )}
             </div>
-
-            {clipType === "video" && (
-              <Section title="AI Auto-Captions" sectionId="auto-captions" defaultOpen={false}>
-                <div className="space-y-3">
-                  <div>
-                    <label className="text-[10px] text-text-secondary block mb-1">
-                      Animation Style
-                    </label>
-                    <Select
-                      value={defaultAnimationStyle}
-                      onValueChange={(v) => setDefaultAnimationStyle(v as CaptionAnimationStyle)}
-                      disabled={isTranscribing}
-                    >
-                      <SelectTrigger className="w-full bg-background-secondary border-border text-text-primary text-[11px]">
-                        <SelectValue />
-                      </SelectTrigger>
-                      <SelectContent className="bg-background-secondary border-border">
-                        {CAPTION_ANIMATION_STYLES.map((style) => (
-                          <SelectItem key={style} value={style}>
-                            {getAnimationStyleDisplayName(style)}
-                          </SelectItem>
-                        ))}
-                      </SelectContent>
-                    </Select>
-                  </div>
-
-                  {transcriptionProgress ? (
-                    <div className="space-y-2">
-                      <div className="flex items-center gap-2">
-                        <Loader2
-                          size={12}
-                          className="animate-spin text-primary"
-                        />
-                        <span className="text-[10px] text-text-primary">
-                          {transcriptionProgress.message}
-                        </span>
-                      </div>
-                      <div className="h-1.5 bg-background-tertiary rounded-full overflow-hidden">
-                        <div
-                          className={`h-full transition-all duration-300 ${
-                            transcriptionProgress.phase === "error"
-                              ? "bg-red-500"
-                              : transcriptionProgress.phase === "complete"
-                                ? "bg-green-500"
-                                : "bg-primary"
-                          }`}
-                          style={{ width: `${transcriptionProgress.progress}%` }}
-                        />
-                      </div>
-                    </div>
-                  ) : (
-                    <button
-                      onClick={handleGenerateSubtitles}
-                      disabled={isTranscribing}
-                      className="w-full py-2 bg-primary hover:bg-primary/80 text-black rounded-lg text-[11px] font-medium transition-all flex items-center justify-center gap-2"
-                    >
-                      <Captions size={14} />
-                      Generate Captions
-                    </button>
-                  )}
-                </div>
-              </Section>
-            )}
-
-            {clipType === "video" && (
-              <Section title="Background Removal" sectionId="background-removal" defaultOpen={false}>
-                <BackgroundRemovalSection clipId={clipId} />
-              </Section>
-            )}
-
-            {clipType === "video" && (
-              <Section title="Auto Reframe" sectionId="auto-reframe" defaultOpen={false}>
-                <AutoReframeSection clipId={clipId} />
-              </Section>
-            )}
-
-            {showAudioEffects && (
-              <Section title="Auto Cut Silence" sectionId="auto-cut-silence" defaultOpen={false}>
-                <AutoCutSilenceSection clipId={clipId} />
-              </Section>
-            )}
-
-            {/* Beat Sync - Sync other clips to this audio's beats */}
-            {clipType === "audio" && (
-              <Section title="Beat Sync" sectionId="beat-sync" defaultOpen={false}>
-                <AudioTextSyncPanel clipId={clipId} />
-              </Section>
-            )}
-
-            {/* Transform */}
-            {showTransformControls && (
-              <Section title="Transform" sectionId="transform">
-                <div className="space-y-3">
-                  <LabeledSlider
-                    label="Position X"
-                    value={transform.position.x}
-                    onChange={(x) =>
-                      handleTransformChange({
-                        position: { ...transform.position, x },
-                      })
-                    }
-                    min={-1920}
-                    max={1920}
-                    step={1}
-                    unit="px"
-                  />
-                  <LabeledSlider
-                    label="Position Y"
-                    value={transform.position.y}
-                    onChange={(y) =>
-                      handleTransformChange({
-                        position: { ...transform.position, y },
-                      })
-                    }
-                    min={-1080}
-                    max={1080}
-                    step={1}
-                    unit="px"
-                  />
-                  <LabeledSlider
-                    label="Scale X"
-                    value={transform.scale.x * 100}
-                    onChange={(x) =>
-                      handleTransformChange({
-                        scale: { ...transform.scale, x: x / 100 },
-                      })
-                    }
-                    min={0}
-                    max={300}
-                    step={1}
-                    unit="%"
-                  />
-                  <LabeledSlider
-                    label="Scale Y"
-                    value={transform.scale.y * 100}
-                    onChange={(y) =>
-                      handleTransformChange({
-                        scale: { ...transform.scale, y: y / 100 },
-                      })
-                    }
-                    min={0}
-                    max={300}
-                    step={1}
-                    unit="%"
-                  />
-                  <LabeledSlider
-                    label="Rotation"
-                    value={transform.rotation}
-                    onChange={(rotation) => handleTransformChange({ rotation })}
-                    min={-180}
-                    max={180}
-                    step={1}
-                    unit="°"
-                  />
-                  <LabeledSlider
-                    label="Opacity"
-                    value={transform.opacity * 100}
-                    onChange={(opacity) =>
-                      handleTransformChange({ opacity: opacity / 100 })
-                    }
-                    min={0}
-                    max={100}
-                    step={1}
-                    unit="%"
-                  />
-                  <LabeledSlider
-                    label="Border Radius"
-                    value={transform.borderRadius || 0}
-                    onChange={(borderRadius) =>
-                      handleTransformChange({ borderRadius })
-                    }
-                    min={0}
-                    max={200}
-                    step={1}
-                    unit="px"
-                  />
-                  {clipType === "image" && (
-                    <div className="space-y-1 pt-2 border-t border-border">
-                      <span className="text-[10px] text-text-secondary">
-                        Fit Mode
-                      </span>
-                      <div className="grid grid-cols-4 gap-1">
-                        {(
-                          ["contain", "cover", "stretch", "none"] as FitMode[]
-                        ).map((mode) => (
-                          <button
-                            key={mode}
-                            onClick={() =>
-                              handleTransformChange({ fitMode: mode })
-                            }
-                            className={`py-1.5 rounded text-[9px] capitalize transition-colors ${
-                              (transform.fitMode || "none") === mode
-                                ? "bg-primary text-white"
-                                : "bg-background-tertiary border border-border text-text-secondary hover:text-text-primary"
-                            }`}
-                          >
-                            {mode === "contain"
-                              ? "Fit"
-                              : mode === "cover"
-                                ? "Fill"
-                                : mode}
-                          </button>
-                        ))}
-                      </div>
-                    </div>
-                  )}
-                </div>
-              </Section>
-            )}
-
-            {/* Crop */}
-            {showVideoControls &&
-              selectedClip &&
-              !selectedClip.mediaId.startsWith("text-") &&
-              !selectedClip.mediaId.startsWith("shape-") &&
-              !selectedClip.mediaId.startsWith("svg-") &&
-              !selectedClip.mediaId.startsWith("sticker-") && (
-                <Section title="Crop" sectionId="crop" defaultOpen={false}>
-                  <CropSection clip={selectedClip as Clip} />
-                </Section>
-              )}
-
-            {/* Speed & Direction */}
-            {showVideoControls &&
-              selectedClip &&
-              !selectedClip.mediaId.startsWith("text-") &&
-              !selectedClip.mediaId.startsWith("shape-") &&
-              !selectedClip.mediaId.startsWith("svg-") &&
-              !selectedClip.mediaId.startsWith("sticker-") && (
-                <Section
-                  title="Speed & Direction"
-                  sectionId="speed"
-                  defaultOpen={true}
-                >
-                  <SpeedSection clip={selectedClip as Clip} />
-                </Section>
-              )}
-
-            {/* Alignment - Position element on canvas */}
-            {(clipType === "video" ||
-              clipType === "image" ||
-              clipType === "text" ||
-              clipType === "shape" ||
-              clipType === "svg" ||
-              clipType === "sticker") && (
-              <Section
-                title="Alignment"
-                sectionId="alignment"
-                defaultOpen={false}
-              >
-                <AlignmentSection clipId={clipId} />
-              </Section>
-            )}
-
-            {/* Blending - Layer compositing blend modes */}
-            {(clipType === "video" ||
-              clipType === "image" ||
-              clipType === "text" ||
-              clipType === "shape" ||
-              clipType === "svg" ||
-              clipType === "sticker") && (
-              <Section
-                title="Blending"
-                sectionId="blending"
-                defaultOpen={false}
-              >
-                <BlendingSection clipId={clipId} />
-              </Section>
-            )}
-
-            {/* 3D Transforms - After Effects-style 3D rotation */}
-            {(clipType === "video" ||
-              clipType === "image" ||
-              clipType === "text" ||
-              clipType === "shape" ||
-              clipType === "svg" ||
-              clipType === "sticker") && (
-              <Section
-                title="3D Transforms"
-                sectionId="transform-3d"
-                defaultOpen={false}
-              >
-                <Transform3DSection clipId={clipId} />
-              </Section>
-            )}
-
-            {/* Keyframes - Using KeyframeEngine */}
-            <Section title="Keyframes" sectionId="keyframes">
-              <KeyframesSection clipId={clipId} />
-            </Section>
-
-            {/* Entry/Exit Transitions - For all visual clips */}
-            {(clipType === "video" ||
-              clipType === "image" ||
-              clipType === "text" ||
-              clipType === "shape" ||
-              clipType === "svg" ||
-              clipType === "sticker") && (
-              <Section
-                title="Entry/Exit Transitions"
-                sectionId="transitions"
-                defaultOpen={false}
-              >
-                <ClipTransitionSection clipId={clipId} />
-              </Section>
-            )}
-
-            {/* Motion Presets - Advanced animation presets */}
-            {(clipType === "video" ||
-              clipType === "image" ||
-              clipType === "shape" ||
-              clipType === "svg" ||
-              clipType === "sticker") && (
-              <Section
-                title="Motion Presets"
-                sectionId="motion-presets"
-                defaultOpen={false}
-              >
-                <MotionPresetsPanel clipId={clipId} />
-              </Section>
-            )}
-
-            {/* Motion Path - Animate position along a path */}
-            {(clipType === "video" ||
-              clipType === "image" ||
-              clipType === "text" ||
-              clipType === "shape" ||
-              clipType === "svg" ||
-              clipType === "sticker") && (
-              <Section
-                title="Motion Path"
-                sectionId="motion-path"
-                defaultOpen={false}
-              >
-                <MotionPathSection clipId={clipId} />
-              </Section>
-            )}
-
-            {/* Particle Effects - Visual particle systems */}
-            {(clipType === "video" ||
-              clipType === "image" ||
-              clipType === "text" ||
-              clipType === "shape" ||
-              clipType === "svg" ||
-              clipType === "sticker") &&
-              selectedClip && (
-                <Section
-                  title="Particle Effects"
-                  sectionId="particle-effects"
-                  defaultOpen={false}
-                >
-                  <ParticleEffectsSectionWrapper
-                    clipId={clipId}
-                    clipDuration={selectedClip.duration}
-                    clipStartTime={selectedClip.startTime}
-                  />
-                </Section>
-              )}
-
-            {/* Emphasis Animation - Looping animations while clip is visible */}
-            {(clipType === "video" ||
-              clipType === "image" ||
-              clipType === "text" ||
-              clipType === "shape" ||
-              clipType === "svg" ||
-              clipType === "sticker") && (
-              <Section
-                title="Emphasis Animation"
-                sectionId="emphasis-animation"
-                defaultOpen={false}
-              >
-                <EmphasisAnimationSection clipId={clipId} />
-              </Section>
-            )}
-
-            {/* Chroma Key - Using ChromaKeyEngine - Only for video/image */}
-            {showVideoControls && (
-              <Section title="Chroma Key (Green Screen)">
-                <div className="space-y-3">
-                  <div className="flex items-center justify-between">
-                    <span className="text-[10px] text-text-secondary">
-                      Enable
-                    </span>
-                    <Switch
-                      checked={chromaKeyEnabled}
-                      onCheckedChange={handleChromaKeyToggle}
-                    />
-                  </div>
-                  {chromaKeyEnabled && (
-                    <>
-                      <div className="flex items-center justify-between">
-                        <span className="text-[10px] text-text-secondary">
-                          Key Color
-                        </span>
-                        <input
-                          type="color"
-                          value={keyColor}
-                          onChange={(e) => handleKeyColorChange(e.target.value)}
-                          className="w-8 h-6 rounded border border-border cursor-pointer"
-                        />
-                      </div>
-                      <LabeledSlider
-                        label="Tolerance"
-                        value={tolerance}
-                        onChange={handleToleranceChange}
-                        unit="%"
-                      />
-                    </>
-                  )}
-                </div>
-              </Section>
-            )}
-
-            {/* Motion Tracking - Using MotionTrackingEngine - Only for video/image */}
-            {showVideoControls && (
-              <Section title="Motion Tracking" sectionId="motion-tracking">
-                <MotionTrackingSection clipId={clipId} />
-              </Section>
-            )}
-
-            {showVideoEffects && (
-              <Section title="Video Effects" sectionId="video-effects">
-                <VideoEffectsSection clipId={clipId} />
-              </Section>
-            )}
-
-            {showVideoEffects && (
-              <Section
-                title="Green Screen"
-                sectionId="green-screen"
-                defaultOpen={false}
-              >
-                <GreenScreenSection clipId={clipId} />
-              </Section>
-            )}
-
-            {/* Picture-in-Picture Section */}
-            {showVideoControls && (
-              <Section
-                title="Picture-in-Picture"
-                sectionId="pip"
-                defaultOpen={false}
-              >
-                <PiPSection clipId={clipId} />
-              </Section>
-            )}
-
-            {showVideoControls && (
-              <Section title="Masking" sectionId="masking" defaultOpen={false}>
-                <MaskSection clipId={clipId} />
-              </Section>
-            )}
-
-            {showVideoControls && (
-              <Section title="Nested Sequences" defaultOpen={false}>
-                <NestedSequenceSection clipId={clipId} />
-              </Section>
-            )}
-
-            {showVideoControls && (
-              <Section title="Adjustment Layers" defaultOpen={false}>
-                <AdjustmentLayerSection clipId={clipId} />
-              </Section>
-            )}
-
-            {showColorGrading && (
-              <Section
-                title="Color Grading"
-                sectionId="color-grading"
-                defaultOpen={false}
-              >
-                <ColorGradingSection clipId={clipId} />
-              </Section>
-            )}
-
-            {showAudioEffects && (
-              <Section
-                title="Audio Effects"
-                sectionId="audio-effects"
-                defaultOpen={false}
-              >
-                <AudioEffectsSection clipId={clipId} />
-              </Section>
-            )}
-
-            {showAudioEffects && (
-              <Section
-                title="Audio Ducking"
-                sectionId="audio-ducking"
-                defaultOpen={false}
-              >
-                <AudioDuckingSection clipId={clipId} />
-              </Section>
-            )}
-
-            {showTextSection && (
-              <Section title="Text Properties" sectionId="text-properties">
-                <TextSection clipId={clipId} />
-              </Section>
-            )}
-
-            {showTextSection && (
-              <Section
-                title="Text Animation"
-                sectionId="text-animation"
-                defaultOpen={false}
-              >
-                <TextAnimationSection clipId={clipId} />
-              </Section>
-            )}
-
-            {showShapeSection && (
-              <Section title="Shape Properties" sectionId="shape-properties">
-                <ShapeSection clipId={clipId} />
-              </Section>
-            )}
-
-            {/* SVG Section */}
-            {showSVGSection && (
-              <Section title="SVG Properties">
-                <SVGSection clipId={clipId} />
-              </Section>
-            )}
-
-            {/* Quick Actions - Only show when there are actions available */}
-            {(showVideoControls || showAudioEffects || showVideoEffects) && (
-              <div className="border border-primary/30 bg-primary/5 rounded-xl p-4 relative overflow-hidden">
-                <div className="flex items-center gap-2 text-primary mb-3">
-                  <Zap size={14} />
-                  <span className="text-xs font-bold">Quick Actions</span>
-                </div>
-                <div className="space-y-2">
-                  {showVideoControls && (
-                    <button
-                      onClick={handleRemoveBackground}
-                      className="w-full py-2 bg-background-tertiary hover:bg-primary hover:text-white border border-border hover:border-primary rounded-lg text-[10px] transition-all"
-                    >
-                      Remove Background
-                    </button>
-                  )}
-                  {showAudioEffects && (
-                    <button
-                      onClick={handleEnhanceAudio}
-                      disabled={isEnhancingAudio}
-                      className={`w-full py-2 border rounded-lg text-[10px] transition-all flex items-center justify-center gap-1.5 ${
-                        audioEnhanced
-                          ? "bg-green-500/20 border-green-500 text-green-400"
-                          : isEnhancingAudio
-                            ? "bg-background-tertiary border-border text-text-muted cursor-not-allowed"
-                            : "bg-background-tertiary hover:bg-primary hover:text-white border-border hover:border-primary"
-                      }`}
-                    >
-                      {isEnhancingAudio ? (
-                        <>
-                          <Loader2 size={12} className="animate-spin" />
-                          Enhancing...
-                        </>
-                      ) : audioEnhanced ? (
-                        "✓ Enhanced"
-                      ) : (
-                        "Enhance Audio"
-                      )}
-                    </button>
-                  )}
-                  {showVideoEffects && (
-                    <button
-                      onClick={handleAutoColor}
-                      className="w-full py-2 bg-background-tertiary hover:bg-primary hover:text-white border border-border hover:border-primary rounded-lg text-[10px] transition-all"
-                    >
-                      Auto-Color
-                    </button>
-                  )}
-                </div>
+          </InspectorTabErrorBoundary>
+        ) : selectedTransition && transitionClipA ? (
+          <div className="space-y-3">
+            <Card variant="green" padding={3} className="rounded-lg border border-accent/30 bg-accent-soft">
+              <div className="flex items-center gap-2">
+                <Shuffle size={14} className="text-accent" aria-hidden />
+                <Text type="supporting" weight="bold" className="text-fg">
+                  {selectedTransition.edge === "in"
+                    ? "Intro Transition"
+                    : selectedTransition.edge === "out"
+                      ? "Outro Transition"
+                      : "Transition"}
+                </Text>
               </div>
-            )}
-          </>
+              <Text type="supporting" display="block" className="mt-1 text-[10px] text-fg-3">
+                {selectedTransition.edge === "in"
+                  ? "From the project background into this clip"
+                  : selectedTransition.edge === "out"
+                    ? "From this clip into the project background"
+                    : "Between two clips - centered on the cut"}
+              </Text>
+            </Card>
+            <TransitionInspector
+              clipA={transitionClipA}
+              clipB={transitionClipB ?? undefined}
+              edge={selectedTransition.edge}
+              transition={selectedTransition}
+              onTransitionUpdate={(id, updates) => {
+                void updateClipTransition(id, updates);
+              }}
+              onTransitionRemove={(id) => {
+                void removeClipTransition(id);
+                clearSelection();
+              }}
+            />
+          </div>
         ) : selectedSubtitle ? (
           <>
             {/* Subtitle Info */}
-            <div className="mb-4 p-3 bg-primary/10 rounded-lg border border-primary/30">
+            <Card variant="green" padding={3} className="mb-4 rounded-lg border border-accent/30 bg-accent-soft">
               <div className="flex items-center gap-2 mb-1">
-                <Captions size={14} className="text-primary" />
-                <span className="text-xs font-bold text-primary">Subtitle</span>
+                <Captions size={14} className="text-accent" aria-hidden />
+                <Text type="supporting" weight="bold" className="text-accent">
+                  Subtitle
+                </Text>
               </div>
-              <p className="text-[10px] text-text-muted">
+              <Text type="supporting" display="block" className="text-[10px] text-fg-3">
                 {selectedSubtitle.startTime.toFixed(2)}s -{" "}
                 {selectedSubtitle.endTime.toFixed(2)}s
-              </p>
-            </div>
+              </Text>
+            </Card>
 
             {/* Subtitle Text Editor */}
             <Section title="Text Content">
               <div className="space-y-3">
-                <textarea
+                <ToolcraftTextAreaControl
+                  label="Subtitle text"
+                  isLabelHidden
                   value={selectedSubtitle.text}
-                  onChange={(e) =>
+                  onChange={(text) =>
                     updateSubtitle(selectedSubtitle.id, {
-                      text: e.target.value,
+                      text,
                     })
                   }
-                  className="w-full h-24 px-3 py-2 bg-background-tertiary border border-border rounded-lg text-xs text-text-primary resize-none focus:outline-none focus:border-primary"
+                  rows={4}
                   placeholder="Enter subtitle text..."
+                  width="100%"
                 />
               </div>
             </Section>
@@ -1231,35 +1103,39 @@ export const InspectorPanel: React.FC = () => {
             <Section title="Timing">
               <div className="space-y-3">
                 <div className="flex items-center justify-between">
-                  <span className="text-[10px] text-text-secondary">
+                  <Text type="supporting" color="secondary" className="text-[10px]">
                     Start Time
-                  </span>
-                  <Input
-                    type="number"
-                    step="0.1"
-                    value={selectedSubtitle.startTime.toFixed(2)}
-                    onChange={(e) =>
+                  </Text>
+                  <ToolcraftNumberInputControl
+                    label="Start Time"
+                    isLabelHidden
+                    step={0.1}
+                    value={selectedSubtitle.startTime}
+                    onChange={(value) =>
                       updateSubtitle(selectedSubtitle.id, {
-                        startTime: parseFloat(e.target.value) || 0,
+                        startTime: value || 0,
                       })
                     }
-                    className="w-20 h-7 text-[10px] bg-background-tertiary border-border text-text-primary text-right"
+                    size="sm"
+                    width={80}
                   />
                 </div>
                 <div className="flex items-center justify-between">
-                  <span className="text-[10px] text-text-secondary">
+                  <Text type="supporting" color="secondary" className="text-[10px]">
                     End Time
-                  </span>
-                  <Input
-                    type="number"
-                    step="0.1"
-                    value={selectedSubtitle.endTime.toFixed(2)}
-                    onChange={(e) =>
+                  </Text>
+                  <ToolcraftNumberInputControl
+                    label="End Time"
+                    isLabelHidden
+                    step={0.1}
+                    value={selectedSubtitle.endTime}
+                    onChange={(value) =>
                       updateSubtitle(selectedSubtitle.id, {
-                        endTime: parseFloat(e.target.value) || 0,
+                        endTime: value || 0,
                       })
                     }
-                    className="w-20 h-7 text-[10px] bg-background-tertiary border-border text-text-primary text-right"
+                    size="sm"
+                    width={80}
                   />
                 </div>
               </div>
@@ -1269,9 +1145,11 @@ export const InspectorPanel: React.FC = () => {
             <Section title="Position">
               <div className="grid grid-cols-3 gap-2">
                 {(["top", "center", "bottom"] as const).map((pos) => (
-                  <button
+                  <SelectableCard
                     key={pos}
-                    onClick={() =>
+                    label={pos}
+                    isSelected={(selectedSubtitle.style?.position || "bottom") === pos}
+                    onChange={() =>
                       updateSubtitle(selectedSubtitle.id, {
                         style: {
                           ...(selectedSubtitle.style || {}),
@@ -1279,14 +1157,12 @@ export const InspectorPanel: React.FC = () => {
                         } as typeof selectedSubtitle.style,
                       })
                     }
-                    className={`py-1.5 rounded text-[10px] capitalize transition-colors ${
-                      (selectedSubtitle.style?.position || "bottom") === pos
-                        ? "bg-primary text-white"
-                        : "bg-background-tertiary border border-border text-text-secondary hover:text-text-primary"
-                    }`}
+                    padding={2}
+                    variant={(selectedSubtitle.style?.position || "bottom") === pos ? "green" : "muted"}
+                    className="text-center capitalize"
                   >
                     {pos}
-                  </button>
+                  </SelectableCard>
                 ))}
               </div>
             </Section>
@@ -1295,28 +1171,27 @@ export const InspectorPanel: React.FC = () => {
             <Section title="Animation">
               <div className="space-y-3">
                 <div className="flex items-center justify-between">
-                  <span className="text-[10px] text-text-secondary">Style</span>
-                  <Select
+                  <Text type="supporting" color="secondary" className="text-[10px]">
+                    Style
+                  </Text>
+                  <Selector
+                    label="Animation style"
+                    isLabelHidden
                     value={selectedSubtitle.animationStyle || "none"}
-                    onValueChange={(v) =>
+                    onChange={(v) =>
                       updateSubtitle(selectedSubtitle.id, {
                         animationStyle: v as CaptionAnimationStyle,
                       })
                     }
-                  >
-                    <SelectTrigger className="w-auto min-w-[100px] bg-background-tertiary border-border text-text-primary text-[10px]">
-                      <SelectValue />
-                    </SelectTrigger>
-                    <SelectContent className="bg-background-secondary border-border">
-                      {CAPTION_ANIMATION_STYLES.map((style) => (
-                        <SelectItem key={style} value={style}>
-                          {getAnimationStyleDisplayName(style)}
-                        </SelectItem>
-                      ))}
-                    </SelectContent>
-                  </Select>
+                    options={CAPTION_ANIMATION_STYLES.map((style) => ({
+                      value: style,
+                      label: getAnimationStyleDisplayName(style),
+                    }))}
+                    size="sm"
+                    width={140}
+                  />
                 </div>
-                <p className="text-[9px] text-text-muted">
+                <Text type="supporting" color="secondary" display="block" className="text-[9px]">
                   {selectedSubtitle.animationStyle === "karaoke" &&
                     "Words fill with color as they're spoken"}
                   {selectedSubtitle.animationStyle === "word-highlight" &&
@@ -1330,14 +1205,16 @@ export const InspectorPanel: React.FC = () => {
                   {(!selectedSubtitle.animationStyle ||
                     selectedSubtitle.animationStyle === "none") &&
                     "Static text, no animation"}
-                </p>
+                </Text>
                 {selectedSubtitle.animationStyle &&
                   selectedSubtitle.animationStyle !== "none" &&
                   !selectedSubtitle.words?.length && (
-                    <p className="text-[9px] text-amber-400 bg-amber-400/10 p-2 rounded">
-                      ⚠️ No word-level timing data. Re-generate captions to
+                    <Card variant="muted" padding={2} className="bg-amber-400/10">
+                      <Text type="supporting" display="block" className="text-[9px] text-amber-400">
+                      No word-level timing data. Re-generate captions to
                       enable animation.
-                    </p>
+                      </Text>
+                    </Card>
                   )}
                 {selectedSubtitle.animationStyle &&
                   selectedSubtitle.animationStyle !== "none" &&
@@ -1345,30 +1222,25 @@ export const InspectorPanel: React.FC = () => {
                   selectedSubtitle.animationStyle !== "word-by-word" && (
                     <div className="pt-2 border-t border-border space-y-2">
                       <div className="flex items-center justify-between">
-                        <span className="text-[10px] text-text-secondary">
+                        <Text type="supporting" color="secondary" className="text-[10px]">
                           Highlight Color
-                        </span>
+                        </Text>
                         <div className="flex items-center gap-2">
-                          <input
-                            type="color"
+                          <ColorSelector
                             value={
                               selectedSubtitle.style?.highlightColor ||
                               "#ffff00"
                             }
-                            onChange={(e) =>
+                            label="Select highlight color"
+                            onChange={(highlightColor) =>
                               updateSubtitle(selectedSubtitle.id, {
                                 style: {
                                   ...(selectedSubtitle.style || {}),
-                                  highlightColor: e.target.value,
+                                  highlightColor,
                                 } as typeof selectedSubtitle.style,
                               })
                             }
-                            className="w-6 h-6 rounded border border-border cursor-pointer"
                           />
-                          <span className="text-[9px] font-mono text-text-muted uppercase">
-                            {selectedSubtitle.style?.highlightColor ||
-                              "#ffff00"}
-                          </span>
                         </div>
                       </div>
                       <div className="grid grid-cols-6 gap-1">
@@ -1380,8 +1252,9 @@ export const InspectorPanel: React.FC = () => {
                           "#ff9f43",
                           "#a55eea",
                         ].map((color) => (
-                          <button
+                          <Button
                             key={color}
+                            label={color}
                             onClick={() =>
                               updateSubtitle(selectedSubtitle.id, {
                                 style: {
@@ -1390,7 +1263,9 @@ export const InspectorPanel: React.FC = () => {
                                 } as typeof selectedSubtitle.style,
                               })
                             }
-                            className={`w-6 h-6 rounded border-2 transition-transform hover:scale-110 ${
+                            variant="ghost"
+                            size="sm"
+                            className={`h-6 w-6 rounded border-2 p-0 transition-transform hover:scale-110 ${
                               (selectedSubtitle.style?.highlightColor ||
                                 "#ffff00") === color
                                 ? "border-white"
@@ -1409,12 +1284,14 @@ export const InspectorPanel: React.FC = () => {
             <Section title="Font">
               <div className="space-y-3">
                 <div className="flex items-center justify-between">
-                  <span className="text-[10px] text-text-secondary">
+                  <Text type="supporting" color="secondary" className="text-[10px]">
                     Font Family
-                  </span>
-                  <Select
+                  </Text>
+                  <Selector
+                    label="Font family"
+                    isLabelHidden
                     value={selectedSubtitle.style?.fontFamily || "Inter"}
-                    onValueChange={(v) =>
+                    onChange={(v) =>
                       updateSubtitle(selectedSubtitle.id, {
                         style: {
                           ...(selectedSubtitle.style || {}),
@@ -1422,64 +1299,56 @@ export const InspectorPanel: React.FC = () => {
                         } as typeof selectedSubtitle.style,
                       })
                     }
-                  >
-                    <SelectTrigger className="max-w-[120px] bg-background-tertiary border-border text-text-primary text-[10px]">
-                      <SelectValue />
-                    </SelectTrigger>
-                    <SelectContent className="bg-background-secondary border-border max-h-60">
-                      <SelectGroup>
-                        <SelectLabel className="text-text-muted text-[10px] font-medium">Popular</SelectLabel>
-                        {["Inter", "Poppins", "Montserrat", "Roboto", "Open Sans", "Lato", "DM Sans"].map((font) => (
-                          <SelectItem key={font} value={font} style={{ fontFamily: font }}>
-                            {font}
-                          </SelectItem>
-                        ))}
-                      </SelectGroup>
-                      <SelectGroup>
-                        <SelectLabel className="text-text-muted text-[10px] font-medium">Display</SelectLabel>
-                        {["Bebas Neue", "Anton", "Oswald", "Teko", "Staatliches", "Alfa Slab One"].map((font) => (
-                          <SelectItem key={font} value={font} style={{ fontFamily: font }}>
-                            {font}
-                          </SelectItem>
-                        ))}
-                      </SelectGroup>
-                      <SelectGroup>
-                        <SelectLabel className="text-text-muted text-[10px] font-medium">Elegant</SelectLabel>
-                        {["Playfair Display", "Cinzel", "Lora", "Merriweather", "DM Serif Display"].map((font) => (
-                          <SelectItem key={font} value={font} style={{ fontFamily: font }}>
-                            {font}
-                          </SelectItem>
-                        ))}
-                      </SelectGroup>
-                      <SelectGroup>
-                        <SelectLabel className="text-text-muted text-[10px] font-medium">Handwritten</SelectLabel>
-                        {["Pacifico", "Lobster", "Dancing Script", "Caveat", "Permanent Marker"].map((font) => (
-                          <SelectItem key={font} value={font} style={{ fontFamily: font }}>
-                            {font}
-                          </SelectItem>
-                        ))}
-                      </SelectGroup>
-                    </SelectContent>
-                  </Select>
+                    options={[
+                      ...Object.entries(FONT_CATEGORIES).flatMap(([category, fonts]) =>
+                        fonts.map((font) => ({
+                          value: font,
+                          label: `${font} (${category})`,
+                        })),
+                      ),
+                      ...customFonts.map((font) => ({
+                        value: font,
+                        label: `${font} (Custom)`,
+                      })),
+                    ]}
+                    size="sm"
+                    width={160}
+                  />
                 </div>
+                <FileInput
+                  label="Upload Custom Font"
+                  isLabelHidden
+                  value={null}
+                  onChange={(picked) => {
+                    if (picked instanceof File) {
+                      void handleSubtitleFontUpload(picked);
+                    }
+                  }}
+                  accept={FONT_FILE_ACCEPT}
+                  mode="input"
+                  placeholder="Upload Custom Font"
+                  width="100%"
+                />
                 <div className="flex items-center justify-between">
-                  <span className="text-[10px] text-text-secondary">
+                  <Text type="supporting" color="secondary" className="text-[10px]">
                     Font Size
-                  </span>
-                  <Input
-                    type="number"
+                  </Text>
+                  <ToolcraftNumberInputControl
+                    label="Font Size"
+                    isLabelHidden
                     min={12}
                     max={72}
                     value={selectedSubtitle.style?.fontSize || 24}
-                    onChange={(e) =>
+                    onChange={(value) =>
                       updateSubtitle(selectedSubtitle.id, {
                         style: {
                           ...(selectedSubtitle.style || {}),
-                          fontSize: parseInt(e.target.value) || 24,
+                          fontSize: value || 24,
                         } as typeof selectedSubtitle.style,
                       })
                     }
-                    className="w-16 h-7 text-[10px] bg-background-tertiary border-border text-text-primary text-right"
+                    size="sm"
+                    width={80}
                   />
                 </div>
               </div>
@@ -1489,70 +1358,63 @@ export const InspectorPanel: React.FC = () => {
             <Section title="Colors">
               <div className="space-y-3">
                 <div className="flex items-center justify-between">
-                  <span className="text-[10px] text-text-secondary">
+                  <Text type="supporting" color="secondary" className="text-[10px]">
                     Text Color
-                  </span>
+                  </Text>
                   <div className="flex items-center gap-2">
-                    <input
-                      type="color"
+                    <ColorSelector
                       value={selectedSubtitle.style?.color || "#ffffff"}
-                      onChange={(e) =>
+                      label="Select subtitle text color"
+                      onChange={(color) =>
                         updateSubtitle(selectedSubtitle.id, {
                           style: {
                             ...(selectedSubtitle.style || {}),
-                            color: e.target.value,
+                            color,
                           } as typeof selectedSubtitle.style,
                         })
                       }
-                      className="w-6 h-6 rounded border border-border cursor-pointer"
                     />
-                    <span className="text-[10px] font-mono text-text-muted uppercase">
-                      {selectedSubtitle.style?.color || "#ffffff"}
-                    </span>
                   </div>
                 </div>
                 <div className="flex items-center justify-between">
-                  <span className="text-[10px] text-text-secondary">
+                  <Text type="supporting" color="secondary" className="text-[10px]">
                     Background
-                  </span>
+                  </Text>
                   <div className="flex items-center gap-2">
-                    <input
-                      type="color"
-                      value={
-                        selectedSubtitle.style?.backgroundColor?.replace(
-                          /rgba?\([^)]+\)/,
-                          "#000000",
-                        ) || "#000000"
-                      }
-                      onChange={(e) => {
-                        const hex = e.target.value;
-                        const r = parseInt(hex.slice(1, 3), 16);
-                        const g = parseInt(hex.slice(3, 5), 16);
-                        const b = parseInt(hex.slice(5, 7), 16);
+                    <ColorSelector
+                      value={cssColorToHex(
+                        selectedSubtitle.style?.backgroundColor,
+                        "#000000",
+                      )}
+                      label="Select subtitle background color"
+                      onChange={(hex) => {
                         updateSubtitle(selectedSubtitle.id, {
                           style: {
                             ...(selectedSubtitle.style || {}),
-                            backgroundColor: `rgba(${r}, ${g}, ${b}, 0.7)`,
+                            backgroundColor: rgbaFromHex(
+                              hex,
+                              cssColorAlpha(
+                                selectedSubtitle.style?.backgroundColor,
+                              ),
+                            ),
                           } as typeof selectedSubtitle.style,
                         });
                       }}
-                      className="w-6 h-6 rounded border border-border cursor-pointer"
                     />
-                    <Select
+                    <Selector
+                      label="Background opacity"
+                      isLabelHidden
                       value={
-                        selectedSubtitle.style?.backgroundColor?.includes("0.7")
-                          ? "0.7"
-                          : selectedSubtitle.style?.backgroundColor?.includes("0.5")
-                            ? "0.5"
-                            : "1"
+                        cssColorAlpha(selectedSubtitle.style?.backgroundColor)
                       }
-                      onValueChange={(v) => {
-                        const currentBg =
-                          selectedSubtitle.style?.backgroundColor ||
-                          "rgba(0, 0, 0, 0.7)";
-                        const newBg = currentBg.replace(
-                          /[\d.]+\)$/,
-                          `${v})`,
+                      onChange={(v) => {
+                        const nextAlpha = v as "0" | "0.5" | "0.7" | "1";
+                        const newBg = rgbaFromHex(
+                          cssColorToHex(
+                            selectedSubtitle.style?.backgroundColor,
+                            "#000000",
+                          ),
+                          nextAlpha,
                         );
                         updateSubtitle(selectedSubtitle.id, {
                           style: {
@@ -1561,17 +1423,15 @@ export const InspectorPanel: React.FC = () => {
                           } as typeof selectedSubtitle.style,
                         });
                       }}
-                    >
-                      <SelectTrigger className="w-auto min-w-[50px] bg-background-tertiary border-border text-text-primary text-[9px] h-6">
-                        <SelectValue />
-                      </SelectTrigger>
-                      <SelectContent className="bg-background-secondary border-border">
-                        <SelectItem value="0">None</SelectItem>
-                        <SelectItem value="0.5">50%</SelectItem>
-                        <SelectItem value="0.7">70%</SelectItem>
-                        <SelectItem value="1">100%</SelectItem>
-                      </SelectContent>
-                    </Select>
+                      options={[
+                        { value: "0", label: "None" },
+                        { value: "0.5", label: "50%" },
+                        { value: "0.7", label: "70%" },
+                        { value: "1", label: "100%" },
+                      ]}
+                      size="sm"
+                      width={80}
+                    />
                   </div>
                 </div>
               </div>
@@ -1579,20 +1439,21 @@ export const InspectorPanel: React.FC = () => {
 
             {/* Delete Subtitle */}
             <div className="pt-4 border-t border-border">
-              <button
+              <Button
+                label="Delete Subtitle"
                 onClick={() => {
                   const { removeSubtitle } = useProjectStore.getState();
                   removeSubtitle(selectedSubtitle.id);
                 }}
-                className="w-full py-2 bg-red-500/20 hover:bg-red-500/30 text-red-400 border border-red-500/30 rounded-lg text-[10px] transition-all"
-              >
-                Delete Subtitle
-              </button>
+                variant="destructive"
+                className="w-full border border-red-500/30 bg-red-500/20 text-red-400 hover:bg-red-500/30"
+              />
             </div>
           </>
         ) : (
           <EmptyState />
         )}
+      </div>
       </div>
     </div>
   );

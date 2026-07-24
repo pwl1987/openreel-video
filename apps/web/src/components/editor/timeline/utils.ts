@@ -1,4 +1,4 @@
-import { Film, Volume2, Image, Type, Shapes, Layers } from "lucide-react";
+import { Film, Volume2, Image, Type, Shapes, Layers } from "@/icons/lucide-compat";
 import type { Track } from "@openreel/core";
 import type {
   SnapPoint,
@@ -174,9 +174,9 @@ export const getTrackInfo = (track: Track, index: number): TrackInfo => {
       return {
         label: `I${index + 1}`,
         icon: Image,
-        color: "bg-purple-500",
-        textColor: "text-purple-400",
-        bgLight: "bg-purple-500/20",
+        color: "bg-primary",
+        textColor: "text-primary",
+        bgLight: "bg-primary/20",
       };
     case "text":
       return {
@@ -209,31 +209,31 @@ export const getClipStyle = (trackType: string): ClipStyle => {
   switch (trackType) {
     case "video":
       return {
-        bg: "bg-primary/10",
-        border: "border-primary/30",
-        text: "text-white/90",
+        bg: "bg-[linear-gradient(160deg,#bcd3e8,#5d7a93)]",
+        border: "border-transparent",
+        text: "text-white",
         selectedText: "text-white",
       };
     case "audio":
       return {
-        bg: "bg-blue-500/10",
-        border: "border-blue-500/30",
-        text: "text-text-secondary",
-        selectedText: "text-blue-400",
+        bg: "bg-[#e6f4ea]",
+        border: "border-[#cfe8d6]",
+        text: "text-[#4a7a55]",
+        selectedText: "text-[#4a7a55]",
       };
     case "image":
       return {
-        bg: "bg-purple-500/10",
-        border: "border-purple-500/30",
-        text: "text-purple-300",
-        selectedText: "text-purple-400",
+        bg: "bg-[linear-gradient(160deg,#c3b1e8,#6a4aa0)]",
+        border: "border-transparent",
+        text: "text-white",
+        selectedText: "text-white",
       };
     default:
       return {
-        bg: "bg-gray-500/10",
-        border: "border-gray-500/30",
-        text: "text-text-secondary",
-        selectedText: "text-text-primary",
+        bg: "bg-[linear-gradient(160deg,#cdd4e0,#8a93a8)]",
+        border: "border-transparent",
+        text: "text-white",
+        selectedText: "text-white",
       };
   }
 };
